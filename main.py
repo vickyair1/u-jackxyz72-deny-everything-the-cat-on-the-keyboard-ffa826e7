@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Deny Everything: a cat caught on the keyboard, paw still on ENTER.
 
-Procedural PIL cartoon, drawn at 2x and downscaled to 1024x1024.
+Procedural cartoon, drawn at 2x and downscaled to 1024x1024.
+Standard library only: the grader image has no Pillow and no fonts,
+so the rasterizer, stroke font and PNG encoder below are hand-rolled.
 Writes /output/entry.png (optional argv[1] overrides for local runs).
 """
 
 import math
+import struct
 import sys
+import zlib
 from pathlib import Path
-
-from PIL import Image, ImageDraw, ImageFont
 
 S = 2  # supersample factor
 W = H = 1024
@@ -28,71 +30,253 @@ KEY = (232, 236, 248)
 KEY_D = (167, 176, 214)
 BOARD = (35, 41, 70)
 
-
-def font(size, bold=True):
-    names = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
-        else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-    for name in names:
-        try:
-            return ImageFont.truetype(name, size * S)
-        except OSError:
-            continue
-    return ImageFont.load_default(size=size * S)
+# Stroke glyphs on a 4-wide, 6-tall grid (y down). Each glyph is a list
+# of polylines; lowercase reuses the capital shape at x-height, with
+# ascenders full height and descenders dropping below the baseline.
+GLYPHS = {
+    "A": [[(0, 6), (2, 0), (4, 6)], [(0.9, 4), (3.1, 4)]],
+    "B": [[(0, 0), (0, 6)], [(0, 0), (2.6, 0), (3.6, 1), (3.6, 2),
+           (2.6, 3), (0, 3)], [(2.6, 3), (3.8, 3.8), (3.8, 5),
+           (2.6, 6), (0, 6)]],
+    "C": [[(3.8, 1.2), (2.8, 0.2), (1.2, 0.2), (0.2, 1.5), (0.2, 4.5),
+           (1.2, 5.8), (2.8, 5.8), (3.8, 4.8)]],
+    "D": [[(0, 0), (0, 6)], [(0, 0), (2.2, 0), (3.8, 1.8), (3.8, 4.2),
+           (2.2, 6), (0, 6)]],
+    "E": [[(3.6, 0), (0, 0), (0, 6), (3.6, 6)], [(0, 3), (3, 3)]],
+    "F": [[(3.6, 0), (0, 0), (0, 6)], [(0, 3), (2.8, 3)]],
+    "G": [[(3.8, 1.2), (2.8, 0.2), (1.2, 0.2), (0.2, 1.5), (0.2, 4.5),
+           (1.2, 5.8), (2.8, 5.8), (4, 5), (4, 3.4), (2.2, 3.4)]],
+    "H": [[(0, 0), (0, 6)], [(4, 0), (4, 6)], [(0, 3), (4, 3)]],
+    "I": [[(2, 0), (2, 6)], [(0.8, 0), (3.2, 0)], [(0.8, 6), (3.2, 6)]],
+    "J": [[(3.6, 0), (3.6, 4.6), (2.6, 6), (0.8, 6), (0.2, 4.8)]],
+    "K": [[(0, 0), (0, 6)], [(3.8, 0), (0.4, 3.2)], [(1.2, 2.6), (4, 6)]],
+    "L": [[(0, 0), (0, 6), (3.6, 6)]],
+    "M": [[(0, 6), (0, 0), (2, 3), (4, 0), (4, 6)]],
+    "N": [[(0, 6), (0, 0), (4, 6), (4, 0)]],
+    "O": [[(1.2, 0), (2.8, 0), (4, 1.6), (4, 4.4), (2.8, 6), (1.2, 6),
+           (0, 4.4), (0, 1.6), (1.2, 0)]],
+    "P": [[(0, 6), (0, 0), (2.8, 0), (4, 1.2), (4, 2.6), (2.8, 3.6),
+           (0, 3.6)]],
+    "Q": [[(1.2, 0), (2.8, 0), (4, 1.6), (4, 4.4), (2.8, 6), (1.2, 6),
+           (0, 4.4), (0, 1.6), (1.2, 0)], [(2.6, 4.4), (4.2, 6.2)]],
+    "R": [[(0, 6), (0, 0), (2.8, 0), (4, 1.2), (4, 2.6), (2.8, 3.6),
+           (0, 3.6)], [(2.2, 3.6), (4, 6)]],
+    "S": [[(3.8, 1), (2.8, 0.1), (1.2, 0.1), (0.2, 1.2), (0.4, 2.6),
+           (3.6, 3.6), (3.8, 5), (2.8, 6), (1, 6), (0.2, 5)]],
+    "T": [[(0, 0), (4, 0)], [(2, 0), (2, 6)]],
+    "U": [[(0, 0), (0, 4.6), (1.2, 6), (2.8, 6), (4, 4.6), (4, 0)]],
+    "V": [[(0, 0), (2, 6), (4, 0)]],
+    "W": [[(0, 0), (0.9, 6), (2, 2.4), (3.1, 6), (4, 0)]],
+    "X": [[(0, 0), (4, 6)], [(4, 0), (0, 6)]],
+    "Y": [[(0, 0), (2, 2.8), (4, 0)], [(2, 2.8), (2, 6)]],
+    "Z": [[(0, 0), (4, 0), (0, 6), (4, 6)]],
+    ".": [[(2, 5.8), (2, 6)]],
+    ",": [[(2.2, 5.2), (1.6, 6.4)]],
+    ";": [[(2, 2.8), (2, 3)], [(2.2, 5.2), (1.6, 6.4)]],
+    ":": [[(2, 1.8), (2, 2)], [(2, 4.8), (2, 5)]],
+    "!": [[(2, 0), (2, 4)], [(2, 5.6), (2, 5.9)]],
+    "'": [[(2.2, 0), (1.8, 1.4)]],
+    "-": [[(0.6, 3), (3.4, 3)]],
+    " ": [],
+}
+ASCENDERS = set("bdfhklt")
+DESCENDERS = set("gjpqy")
 
 
 class Canvas:
-    def __init__(self):
-        self.img = Image.new("RGB", (W * S, H * S), (11, 16, 38))
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+    """Tiny RGB rasterizer at S-times resolution, scene coords 1024."""
 
-    def box(self, x0, y0, x1, y1):
-        return [x0 * S, y0 * S, x1 * S, y1 * S]
+    def __init__(self):
+        self.w = W * S
+        self.h = H * S
+        self.px = bytearray(bytes((11, 16, 38)) * (self.w * self.h))
+
+    def span(self, y, x0, x1, color):
+        if y < 0 or y >= self.h:
+            return
+        x0 = max(0, int(math.ceil(x0)))
+        x1 = min(self.w - 1, int(math.floor(x1)))
+        if x1 < x0:
+            return
+        base = (y * self.w + x0) * 3
+        n = x1 - x0 + 1
+        if len(color) == 3 or color[3] >= 255:
+            self.px[base:base + 3 * n] = bytes(color[:3]) * n
+        else:
+            a = color[3] / 255.0
+            for i in range(base, base + 3 * n, 3):
+                self.px[i] = int(color[0] * a + self.px[i] * (1 - a))
+                self.px[i + 1] = int(color[1] * a + self.px[i + 1] * (1 - a))
+                self.px[i + 2] = int(color[2] * a + self.px[i + 2] * (1 - a))
+
+    def _ellipse_fill(self, cx, cy, rx, ry, color):
+        cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            t = (y + 0.5 - cy) / ry
+            if abs(t) >= 1:
+                continue
+            dx = rx * math.sqrt(1 - t * t)
+            self.span(y, cx - dx, cx + dx, color)
 
     def ell(self, cx, cy, rx, ry, fill, outline=None, width=0):
-        self.d.ellipse(self.box(cx - rx, cy - ry, cx + rx, cy + ry),
-                       fill=fill, outline=outline, width=width * S)
+        if outline and width:
+            self._ellipse_fill(cx, cy, rx, ry, outline)
+            self._ellipse_fill(cx, cy, rx - width, ry - width, fill)
+        else:
+            self._ellipse_fill(cx, cy, rx, ry, fill)
+
+    def _rrect_fill(self, x0, y0, x1, y1, r, color):
+        x0, y0, x1, y1, r = x0 * S, y0 * S, x1 * S, y1 * S, r * S
+        for y in range(int(y0), int(y1) + 1):
+            cy = min(max(y + 0.5, y0 + r), y1 - r)
+            dy = y + 0.5 - cy
+            inset = r - math.sqrt(max(0.0, r * r - dy * dy))
+            self.span(y, x0 + inset, x1 - inset, color)
 
     def rrect(self, x0, y0, x1, y1, r, fill, outline=None, width=0):
-        self.d.rounded_rectangle(self.box(x0, y0, x1, y1), radius=r * S,
-                                 fill=fill, outline=outline, width=width * S)
+        if outline and width:
+            self._rrect_fill(x0, y0, x1, y1, r, outline)
+            self._rrect_fill(x0 + width, y0 + width, x1 - width,
+                             y1 - width, max(1, r - width), fill)
+        else:
+            self._rrect_fill(x0, y0, x1, y1, r, fill)
+
+    def rect(self, x0, y0, x1, y1, color):
+        for y in range(int(y0 * S), int(y1 * S) + 1):
+            self.span(y, x0 * S, x1 * S, color)
 
     def poly(self, pts, fill, outline=None, width=0):
         p = [(x * S, y * S) for x, y in pts]
-        self.d.polygon(p, fill=fill)
+        ys = [q[1] for q in p]
+        for y in range(int(min(ys)), int(max(ys)) + 1):
+            yc = y + 0.5
+            nodes = []
+            for i in range(len(p)):
+                xa, ya = p[i]
+                xb, yb = p[(i + 1) % len(p)]
+                if (ya <= yc < yb) or (yb <= yc < ya):
+                    nodes.append(xa + (yc - ya) * (xb - xa) / (yb - ya))
+            nodes.sort()
+            for i in range(0, len(nodes) - 1, 2):
+                self.span(y, nodes[i], nodes[i + 1], fill)
         if outline and width:
-            self.d.line(p + [p[0]], fill=outline, width=width * S, joint="curve")
+            self.line(list(pts) + [pts[0]], outline, width)
 
     def line(self, pts, fill, width):
+        r = width * S / 2.0
         p = [(x * S, y * S) for x, y in pts]
-        self.d.line(p, fill=fill, width=width * S, joint="curve")
-        for x, y in (p[0], p[-1]):
-            r = width * S / 2
-            self.d.ellipse([x - r, y - r, x + r, y + r], fill=fill)
+        if len(p) == 1:
+            p = p * 2
+        for (xa, ya), (xb, yb) in zip(p, p[1:]):
+            dist = math.hypot(xb - xa, yb - ya)
+            steps = max(1, int(dist / max(1.0, r * 0.5)))
+            for i in range(steps + 1):
+                cx = xa + (xb - xa) * i / steps
+                cy = ya + (yb - ya) * i / steps
+                for y in range(int(cy - r), int(cy + r) + 1):
+                    t = (y + 0.5 - cy) / r if r else 1
+                    if abs(t) >= 1:
+                        continue
+                    dx = r * math.sqrt(1 - t * t)
+                    self.span(y, cx - dx, cx + dx, fill)
 
     def arc(self, cx, cy, rx, ry, a0, a1, fill, width):
-        self.d.arc(self.box(cx - rx, cy - ry, cx + rx, cy + ry),
-                   a0, a1, fill=fill, width=width * S)
+        # PIL angles: 0 at 3 o'clock, growing clockwise (y down).
+        cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
+        hw = width * S / 2.0
+        for y in range(int(cy - ry - hw), int(cy + ry + hw) + 1):
+            for x in range(int(cx - rx - hw), int(cx + rx + hw) + 1):
+                dx, dy = x + 0.5 - cx, y + 0.5 - cy
+                q = math.hypot(dx / rx, dy / ry)
+                if abs(q - 1.0) * min(rx, ry) > hw:
+                    continue
+                ang = math.degrees(math.atan2(dy / ry, dx / rx)) % 360
+                if a0 % 360 <= ang <= a1 % 360 or a0 > a1:
+                    self.span(y, x, x, fill)
 
-    def text(self, x, y, s, size, fill, anchor="la", bold=True):
-        self.d.text((x * S, y * S), s, font=font(size, bold),
-                    fill=fill, anchor=anchor)
+    def text(self, x, y, s, size, fill, anchor="la", bold=True, rot=0):
+        cap = size * 0.72            # cap height in scene px
+        unit = cap / 6.0             # one glyph-grid unit
+        advance = size * 0.54
+        total = advance * len(s) - (advance - 4 * unit)
+        if anchor == "mm":
+            x -= total / 2
+            y -= cap / 2
+        elif anchor == "rm":
+            x -= total
+            y -= cap / 2
+        stroke = max(2.0, size * (0.17 if bold else 0.12))
+        cosr, sinr = math.cos(rot), math.sin(rot)
+        ox, oy = x, y
+        for ch in s:
+            glyph = GLYPHS.get(ch.upper(), [])
+            if ch.islower() and ch in ASCENDERS:
+                top, scale = 0.0, 1.0
+            elif ch.islower() and ch in DESCENDERS:
+                top, scale = 1.9, 0.85
+            elif ch.islower():
+                top, scale = 1.9, 0.68
+            else:
+                top, scale = 0.0, 1.0
+            for stroke_pts in glyph:
+                pts = []
+                for gx, gy in stroke_pts:
+                    px = x + gx * unit
+                    py = y + (top + gy * scale) * unit
+                    if rot:
+                        dx, dy = px - ox, py - oy
+                        px = ox + dx * cosr - dy * sinr
+                        py = oy + dx * sinr + dy * cosr
+                    pts.append((px, py))
+                self.line(pts, fill, stroke)
+            x += advance
 
     def keycap(self, cx, cy, size, angle, label, fill=KEY):
-        cap = Image.new("RGBA", (size * 2 * S, size * 2 * S), (0, 0, 0, 0))
-        cd = ImageDraw.Draw(cap)
-        m = size * S // 2
-        cd.rounded_rectangle([m, m, m + size * S, m + size * S],
-                             radius=12 * S, fill=fill + (255,),
-                             outline=INK + (255,), width=6 * S)
-        cd.text((size * S, size * S), label, font=font(int(size * 0.52)),
-                fill=SCREEN_INK + (255,), anchor="mm")
-        cap = cap.rotate(angle, resample=Image.BICUBIC, expand=False)
-        self.img.paste(cap, (int((cx - size) * S), int((cy - size) * S)), cap)
-        self.d = ImageDraw.Draw(self.img, "RGBA")
+        # Rotated rounded square via inverse-rotation point test.
+        half = size / 2.0
+        rad = math.radians(-angle)
+        cosr, sinr = math.cos(rad), math.sin(rad)
+        reach = int((half + 8) * 1.45)
+        for yy in range(cy - reach, cy + reach + 1):
+            run = None
+            for xx in range(cx - reach, cx + reach + 1):
+                dx, dy = xx - cx, yy - cy
+                lx = dx * cosr - dy * sinr
+                ly = dx * sinr + dy * cosr
+                qx = max(abs(lx) - (half - 12), 0.0)
+                qy = max(abs(ly) - (half - 12), 0.0)
+                d = math.hypot(qx, qy) - 12
+                col = None
+                if d <= 0:
+                    col = INK if d > -6 else fill
+                if col is not None and run is None:
+                    run = [xx, xx, col]
+                elif col is not None and run and run[2] == col:
+                    run[1] = xx
+                elif run:
+                    for sy in range(yy * S, (yy + 1) * S):
+                        self.span(sy, run[0] * S, (run[1] + 1) * S - 1,
+                                  run[2])
+                    run = [xx, xx, col] if col is not None else None
+            if run:
+                for sy in range(yy * S, (yy + 1) * S):
+                    self.span(sy, run[0] * S, (run[1] + 1) * S - 1, run[2])
+        self.text(cx, cy, label, int(size * 0.52), SCREEN_INK, anchor="mm",
+                  rot=math.radians(-angle))
+
+    def halo_ring(self, cx, cy, rx, ry, angle, color, width):
+        rad = math.radians(angle)
+        cosr, sinr = math.cos(rad), math.sin(rad)
+        reach = int(rx + width)
+        for yy in range(int(cy - reach), int(cy + reach) + 1):
+            for xx in range(int(cx - reach), int(cx + reach) + 1):
+                dx, dy = xx - cx, yy - cy
+                lx = dx * cosr + dy * sinr
+                ly = -dx * sinr + dy * cosr
+                q = math.hypot(lx / rx, ly / ry)
+                if abs(q - 1.0) * ry <= width / 2.0:
+                    for sy in range(yy * S, (yy + 1) * S):
+                        self.span(sy, xx * S, (xx + 1) * S - 1, color)
 
 
 def background(c):
@@ -100,7 +284,7 @@ def background(c):
     for y in range(H * S):
         t = y / (H * S)
         col = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
-        c.d.line([(0, y), (W * S, y)], fill=col)
+        c.span(y, 0, W * S - 1, col)
     # screen-glow halo behind the monitor
     for r, a in ((430, 26), (360, 34), (300, 42)):
         c.ell(720, 270, r, r * 0.72, (94, 200, 255, a))
@@ -114,7 +298,7 @@ def monitor(c):
     c.rrect(478, 78, 966, 438, 14, SCREEN)
     # window bar
     c.rrect(478, 78, 966, 128, 14, (174, 226, 248))
-    c.d.rectangle(c.box(478, 108, 966, 128), fill=(174, 226, 248))
+    c.rect(478, 108, 966, 128, (174, 226, 248))
     for i, col in enumerate((RED, GOLD, (80, 200, 140))):
         c.ell(508 + i * 34, 103, 11, 11, col)
     c.text(946, 103, "mail", 26, SCREEN_INK, anchor="rm")
@@ -255,21 +439,14 @@ def head(c):
 
 def halo(c):
     # crooked halo: innocence, slightly slipped
-    ring = Image.new("RGBA", (340 * S, 150 * S), (0, 0, 0, 0))
-    rd = ImageDraw.Draw(ring)
-    rd.ellipse([20 * S, 34 * S, 320 * S, 116 * S], outline=GOLD + (255,),
-               width=17 * S)
-    rd.ellipse([20 * S, 34 * S, 320 * S, 116 * S], outline=INK + (255,),
-               width=3 * S)
-    ring = ring.rotate(-13, resample=Image.BICUBIC, expand=False)
-    c.img.paste(ring, (int(252 * S), int(26 * S)), ring)
-    c.d = ImageDraw.Draw(c.img, "RGBA")
+    c.halo_ring(422, 106, 150, 41, -13, INK, 23)
+    c.halo_ring(422, 106, 150, 41, -13, GOLD, 15)
 
 
 def bubble(c):
     c.ell(150, 150, 132, 72, (255, 255, 255), INK, 7)
     c.poly([(232, 196), (292, 252), (196, 214)], (255, 255, 255), INK, 6)
-    c.d.ellipse(c.box(112, 116, 252, 196), fill=(255, 255, 255))
+    c.ell(182, 156, 70, 40, (255, 255, 255))
     c.text(150, 150, "wasn't me.", 40, INK, anchor="mm")
 
 
@@ -293,18 +470,69 @@ def render():
     c.keycap(596, 238, 64, -16, ";", fill=GOLD)
     for x, y in ((96, 716), (726, 680)):
         c.arc(x, y, 44, 26, 20, 150, (255, 255, 255, 200), 7)
-    img = c.img.resize((W, H), Image.LANCZOS)
-    return img
+    return c
+
+
+def downscale(c):
+    """Box-average the 2x buffer down to 1024x1024 RGB rows."""
+    rows = []
+    src = c.px
+    stride = c.w * 3
+    for y in range(H):
+        row = bytearray(W * 3)
+        top = (2 * y) * stride
+        bot = top + stride
+        for x in range(W):
+            i = top + 6 * x
+            j = bot + 6 * x
+            o = 3 * x
+            row[o] = (src[i] + src[i + 3] + src[j] + src[j + 3] + 2) >> 2
+            row[o + 1] = (src[i + 1] + src[i + 4] + src[j + 1]
+                          + src[j + 4] + 2) >> 2
+            row[o + 2] = (src[i + 2] + src[i + 5] + src[j + 2]
+                          + src[j + 5] + 2) >> 2
+        rows.append(bytes(row))
+    return rows
+
+
+def png_bytes(rows):
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    prev = bytes(W * 3)
+    for row in rows:
+        # pick the cheapest of None / Sub / Up by signed-byte magnitude
+        cands = []
+        for ftype in (0, 1, 2):
+            if ftype == 0:
+                filt = row
+            elif ftype == 1:
+                filt = bytes((row[i] - (row[i - 3] if i >= 3 else 0)) & 255
+                             for i in range(len(row)))
+            else:
+                filt = bytes((row[i] - prev[i]) & 255
+                             for i in range(len(row)))
+            cost = sum(b if b < 128 else 256 - b for b in filt)
+            cands.append((cost, ftype, filt))
+        _, ftype, filt = min(cands)
+        raw.append(ftype)
+        raw += filt
+        prev = row
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
 
 
 def main():
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("/output/entry.png")
     target.parent.mkdir(parents=True, exist_ok=True)
-    img = render()
-    assert img.size == (1024, 1024)
-    img.save(target, format="PNG", optimize=True)
-    size = target.stat().st_size
-    assert 0 < size <= 1_048_576, f"entry.png is {size} bytes, gate is 1 MiB"
+    data = png_bytes(downscale(render()))
+    assert 0 < len(data) <= 1_048_576, \
+        f"entry.png is {len(data)} bytes, gate is 1 MiB"
+    target.write_bytes(data)
     return 0
 
 
